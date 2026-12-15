@@ -1,7 +1,10 @@
 -- Bronze (Raw) layer, SQL Server. Append-only: never UPDATE or DELETE.
 -- Every row carries its source file and dwh_loaded_at so any load can be audited or replayed.
 -- Idempotent: safe to re-run.
--- Run once, e.g.: sqlcmd -S <server> -d <db> -E -i sql/bronze/001_create_bronze.sql
+-- Run once: paste the whole script into a new query in SSMS and Execute.
+
+USE WeatherProject;
+GO
 
 IF SCHEMA_ID('bronze') IS NULL EXEC('CREATE SCHEMA bronze');
 GO

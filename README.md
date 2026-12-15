@@ -1,90 +1,194 @@
-# Weather Forecast and Warning in Jakarta for Commute Decision Making
+# Weather Forecast and Warning for Commute Decision Making
 
-Weather-based commute decision for Jakarta: should I ride a motorbike, ride with a rain jacket, or take a car? Pipeline is ELT, on-prem, Medallion architecture (Landing → Bronze → Silver → Gold → Power BI).
+Should I ride a motorbike, ride with a rain jacket, or take a car? This project pulls Jakarta and Banten weather data from BMKG, stores it in SQL Server, and turns it into a daily commute recommendation. It is an on-prem ELT pipeline using the Medallion architecture (Landing → Bronze → Silver → Gold → Power BI).
 
-> This README is the persistent project context. Keep it in sync with the design so any session or platform can pick up where the last one stopped.
+![Architecture](assets/architecture.png)
 
 ## Status
 
 | Layer | Status |
 |---|---|
-| 1. Sources | BMKG forecast + early warning pulled directly, wilayah CSV from GitHub |
-| 2. Landing | Done: `API_Data_Landing_Script.py` (route forecast, warning RSS + CAP, wilayah CSV) |
-| 3. Bronze | Written, not yet run on a live SQL Server: `sql/bronze/001_create_bronze.sql` + `Bronze_Load_Script.py` (dry-run tested only) |
+| 1. Sources | Done: BMKG forecast + early warning, wilayah CSV from GitHub |
+| 2. Landing | Done: `API_Data_Landing_Script.py` |
+| 3. Bronze | Done: `sql/bronze/001_create_bronze.sql` + `Bronze_Load_Script.py` |
 | 4. Silver | Not started |
 | 5. Gold | Not started |
-| 6. Dashboard | Not started |
+| 6. Dashboard (Power BI) | Not started |
 | Orchestration (Airflow + Docker) | Not started |
 | Git + CI (GitHub Actions) | Not started |
 
-## High-level architecture
+## Quick start
+
+Gets you from a fresh clone to data in the Bronze tables.
+
+### Prerequisites
+
+- Windows with Python 3
+- SQL Server and SQL Server Management Studio (SSMS)
+- ODBC Driver 18 for SQL Server (Driver 17 also works, see step 4)
+
+### Steps
+
+**1. Install the Python packages**
 
 ```
-Sources → Landing → Bronze (Raw) → Silver (Clean) → Gold (Serving) → Dashboard (Power BI)
-                         SQL Server (all three DWH layers)
-
-Orchestration: Apache Airflow in Docker      CI: GitHub Actions (lint, test, SQL check)
+pip install requests pyodbc
 ```
+
+**2. Create the database.** Open SSMS, connect to your server, open a new query and run:
+
+```sql
+CREATE DATABASE WeatherProject;
+```
+
+**3. Create the Bronze tables.** Open a new query, paste the whole content of `sql/bronze/001_create_bronze.sql` and run it. The script starts with `USE WeatherProject;`, so the tables always land in the right database. It is safe to run again. In Object Explorer, right-click **Databases → Refresh** to see `WeatherProject → Tables → bronze.*`.
+
+**4. Create the `.env` file** in the project root (it is git-ignored):
+
+```
+BRONZE_DB_SERVER=<your server name, as shown in SSMS>
+BRONZE_DB_NAME=WeatherProject
+```
+
+Optional settings:
+
+| Variable | When to set it |
+|---|---|
+| `BRONZE_DB_USER`, `BRONZE_DB_PASSWORD` | Only for SQL login. If `BRONZE_DB_USER` is empty, Windows authentication is used. |
+| `BRONZE_DB_DRIVER` | Only if you do not have ODBC Driver 18, e.g. `ODBC Driver 17 for SQL Server`. |
+
+Save the file before running anything. An empty `.env` gives the error `Set BRONZE_DB_SERVER and BRONZE_DB_NAME`.
+
+**5. Pull the raw data into `Landing/`**
+
+```
+python API_Data_Landing_Script.py
+```
+
+**6. Check what Bronze would load** (no database needed)
+
+```
+python Bronze_Load_Script.py --dry-run
+```
+
+**7. Load Bronze**
+
+```
+python Bronze_Load_Script.py
+```
+
+**8. Check the result in SSMS**
+
+```sql
+SELECT * FROM bronze.manual_decision_rule;
+```
+
+Re-running steps 5 and 7 is safe: files already loaded are skipped, so no duplicate rows.
+
+## Repo layout
+
+```
+.
+├── API_Data_Landing_Script.py      Landing: pull raw files from the sources
+├── Bronze_Load_Script.py           Bronze: load Landing + config into SQL Server
+├── README.md
+├── .env                            DB connection settings (git-ignored, you create it)
+│
+├── config/                         Seed CSVs, tracked in git
+│   ├── route_point.csv             Route points with adm4 code
+│   └── decision_rule.csv           Decision thresholds (placeholder values)
+│
+├── sql/
+│   └── bronze/
+│       └── 001_create_bronze.sql   Bronze schema + 5 tables
+│
+├── assets/
+│   └── architecture.png            Diagram used in this README
+│
+└── Landing/                        Raw output, git-ignored, created by the Landing script
+    ├── bmkg_cuaca_<adm4>_<ts>.json                    one per route point
+    ├── bmkg_peringatan_dini_rss_<ts>.xml              warning feed
+    ├── bmkg_peringatan_dini_cap_<cap_id>_<ts>.xml     one per relevant warning
+    └── ref_wilayah_<ts>.csv                           wilayah reference
+```
+
+`<ts>` is the pull time in UTC, e.g. `20261215T085503Z`. The Bronze loader reads it from the file name.
+
+## How it works
 
 ### 1. Sources
 
 | Source | Content |
 |---|---|
-| API BMKG, Prakiraan Cuaca | JSON, per kelurahan, 3 days, every 3 hours |
-| API BMKG, Peringatan Dini | RSS + CAP XML: severity, time, polygon |
-| Wilayah CSV (GitHub: Tooya12/Kode-Wilayah-Indonesia, Kepmendagri 2022) | Kode + name for Jakarta and Kota Tangerang |
-| Config (seed CSV in repo): Titik rute | Origin, via points, destination |
-| Config (seed CSV in repo): Aturan keputusan | Thresholds for rain, wind, warning |
+| BMKG forecast API | JSON per kelurahan, 3 days, every 3 hours |
+| BMKG early warning | RSS + CAP XML: severity, time, polygon |
+| Wilayah CSV ([Tooya12/Kode-Wilayah-Indonesia](https://github.com/Tooya12/Kode-Wilayah-Indonesia), Kepmendagri 2022) | Area code and name, Jakarta and Kota Tangerang only |
+| `config/route_point.csv` | Origin, via points, destination |
+| `config/decision_rule.csv` | Thresholds for rain, wind, warning |
+
+No API key is needed. BMKG allows 60 requests per minute per IP, so the script waits 1 s between calls and retries with backoff on 429 and 5xx.
 
 ### 2. Landing
 
-- Raw files only: JSON / XML / CSV.
-- Naming: per source, entity, date, with UTC timestamp.
-- Python extract: `requests` + retry. Takes adm4 for each route point. Saves whatever the API returns, no transformation.
+Raw files exactly as the source returned them, no transformation. File names carry the source, the entity and the UTC pull time (see the layout above).
 
-### 3. Bronze (Raw), SQL Server
+| Source | URL | Output |
+|---|---|---|
+| Forecast per route adm4 | `api.bmkg.go.id/publik/prakiraan-cuaca?adm4=` (301 redirects to `www.bmkg.go.id/publik/cuaca/<adm4>`) | `bmkg_cuaca_<adm4>_<ts>.json` |
+| Early warning feed | `www.bmkg.go.id/alerts/nowcast/id` (RSS) | `bmkg_peringatan_dini_rss_<ts>.xml` |
+| Early warning detail | CAP link of each RSS item that mentions Jakarta or Banten | `bmkg_peringatan_dini_cap_<cap_id>_<ts>.xml` |
+| Wilayah reference | GitHub raw CSV, rows `31*` and `36.71*` only | `ref_wilayah_<ts>.csv` |
 
-- Append-only tables: `bmkg_cuaca`, `bmkg_peringatan_dini`, `kaggle_wilayah`, `manual_route_point`, `manual_decision_rule`.
-- Raw payload plus `dwh_loaded_at`.
-- Purpose: history and audit, replay any time.
+The BMKG "Jakarta" warning also lists nearby areas (e.g. Ciputat, Serpong). Check the CAP area when joining to route points in Silver.
 
-### 4. Silver (Clean), SQL Server
+### 3. Bronze (raw), SQL Server
 
-- Parse JSON / XML.
-- Dedup snapshots.
-- UTC → WIB.
-- Map area codes.
-- Polygon → geography.
-- Check types and nulls.
-- Purpose: one clean, consistent version of the data.
+Append-only tables in schema `bronze`. Never updated or deleted. Every row keeps its `source_file` and `dwh_loaded_at` (UTC), so any load can be audited or replayed. Payloads are stored as text, untouched.
 
-### 5. Gold (Serving), SQL Server
+| Table | Grain | Load rule |
+|---|---|---|
+| `bronze.bmkg_cuaca` | 1 row per Landing JSON file | skip file already loaded (unique `source_file`) |
+| `bronze.bmkg_peringatan_dini` | 1 row per RSS or CAP XML file (`doc_type`, `cap_id`) | same |
+| `bronze.kaggle_wilayah` | 1 row per CSV line | skip file already loaded |
+| `bronze.manual_route_point`, `bronze.manual_decision_rule` | 1 row per config row, grouped by `batch_id` | new batch only if the CSV sha256 differs from the last batch |
 
-- Star schema (views): `dim_area`, `dim_date`, `dim_time`, `fact_forecast`, `fact_warning`, `bridge_route_area`, `bridge_warning_area`.
-- `agg_commute_decision`.
-- Purpose: answer "should I ride tomorrow?".
+One load run is one transaction: it fully succeeds or loads nothing.
 
-### 6. Dashboard (Power BI)
+### 4. Silver (clean), planned
 
-- Morning recommendation, e.g. **NAIK MOTOR** (bring a rain jacket).
-- Rain-risk heatmap along the route (e.g. Jakbar → Jakpus: green = safe, red = risky).
-- Warning card (BMKG): event, severity, valid until, whether it hits the route, and its risk.
-- Hourly weather by departure time: temperature, rain, wind, humidity. Morning vs evening, up to 3 days.
-- Footer: data source BMKG (attribution required).
+Parse JSON and XML, dedup snapshots, convert UTC to WIB, map area codes, polygon to geography, check types and nulls. Goal: one clean, consistent version of the data.
+
+### 5. Gold (serving), planned
+
+Star schema as views: `dim_area`, `dim_date`, `dim_time`, `fact_forecast`, `fact_warning`, `bridge_route_area`, `bridge_warning_area`, plus `agg_commute_decision`. Goal: answer "what do I ride tomorrow?".
+
+### 6. Dashboard (Power BI), planned
+
+- Morning recommendation, e.g. **NAIK MOTOR** (bring a rain jacket)
+- Rain-risk heatmap along the route
+- BMKG warning card: event, severity, valid until, whether it hits the route
+- Hourly weather by departure time, up to 3 days
+- Footer: data source BMKG (attribution required)
 
 ## Decision logic
 
-Default first, then overridden by rows in `manual_decision_rule`.
+Defaults first, then overridden by rows in `manual_decision_rule`.
 
 | Result | Condition |
 |---|---|
 | MOTOR | No rain on route, no warning |
 | MOTOR + jas hujan | Light rain, no warning |
-| MOBIL | Moderate / heavy / thunderstorm rain, or a warning hits the route |
+| MOBIL | Moderate or heavy rain, thunderstorm, or a warning hits the route |
 
-## Orchestration (Airflow in Docker)
+## Route
 
-Schedule is set before departure time.
+Metland Puri (Kel. Petir, Kec. Cipondoh, Kota Tangerang, Banten, `36.71.05.1006`) → Wisma 46 (Kel. Karet Tengsin, Kec. Tanah Abang, Jakarta Pusat, `31.71.07.1003`).
+
+The origin is in Banten, so the wilayah filter and warning filter cover both Jakarta and Banten. To add via points, add rows to `config/route_point.csv`.
+
+## Planned: orchestration and CI
+
+Airflow on Docker, scheduled before departure time:
 
 | DAG | Schedule |
 |---|---|
@@ -93,62 +197,11 @@ Schedule is set before departure time.
 | `el_reference` | Kaggle + config, manual |
 | `tr_commute_decision` | Silver → Gold |
 
-## Git + CI
-
 GitHub Actions: lint, test, SQL check.
-
-## Repo layout (current)
-
-```
-API_Data_Landing_Script.py   # Landing extract
-config/route_point.csv       # route points with adm4 (tracked)
-config/decision_rule.csv     # decision thresholds, placeholder values (tracked)
-Bronze_Load_Script.py        # Landing + config -> SQL Server bronze schema
-sql/bronze/001_create_bronze.sql # bronze DDL (idempotent)
-Landing/                     # raw output, git-ignored (local only)
-```
-
-## Route
-
-Metland Puri (Kel. Petir, Kec. Cipondoh, Kota Tangerang, Banten, `36.71.05.1006`) → Wisma 46 (Kel. Karet Tengsin, Kec. Tanah Abang, Jakarta Pusat, `31.71.07.1003`). The origin is in Banten, so the wilayah filter and warning filter cover Jakarta and Banten. Via points can be added as rows in `config/route_point.csv`.
-
-## Landing script
-
-`python API_Data_Landing_Script.py` saves raw files to `Landing/`, UTC timestamp in the name, with retry (backoff on 429/5xx):
-
-| Source | URL | Output |
-|---|---|---|
-| Forecast per route adm4 | `api.bmkg.go.id/publik/prakiraan-cuaca?adm4=` (301 redirects to `www.bmkg.go.id/publik/cuaca/<adm4>`) | `bmkg_cuaca_<adm4>_<ts>.json` |
-| Early warning feed | `www.bmkg.go.id/alerts/nowcast/id` (RSS) | `bmkg_peringatan_dini_rss_<ts>.xml` |
-| Early warning detail | CAP link of each RSS item that mentions Jakarta or Banten | `bmkg_peringatan_dini_cap_<id>_<ts>.xml` |
-| Wilayah reference | GitHub raw CSV, rows `31*` and `36.71*` only | `ref_wilayah_<ts>.csv` |
-
-Notes:
-- BMKG limit is 60 requests per minute per IP. Script pauses 1 s between calls.
-- The BMKG "Jakarta" warning also lists nearby areas (e.g. Ciputat, Serpong), so check the CAP area when joining to route points in Silver.
-- No API key needed.
-
-## Bronze load
-
-`sql/bronze/001_create_bronze.sql` creates schema `bronze` with 5 append-only tables. `python Bronze_Load_Script.py` loads them (`--dry-run` shows what would load, no DB needed).
-
-| Table | Grain | Load rule |
-|---|---|---|
-| `bronze.bmkg_cuaca` | 1 row per Landing JSON file | skip file already loaded (unique `source_file`) |
-| `bronze.bmkg_peringatan_dini` | 1 row per RSS or CAP XML file (`doc_type`, `cap_id`) | same |
-| `bronze.kaggle_wilayah` | 1 row per CSV line | skip file already loaded |
-| `bronze.manual_route_point`, `bronze.manual_decision_rule` | 1 row per config row, grouped by `batch_id` | new batch only if CSV sha256 differs from the last batch |
-
-All tables: `source_file`, `dwh_loaded_at` (UTC). Payloads stored as text, untouched. Whole run is one transaction. Connection via `.env` (git-ignored): `BRONZE_DB_SERVER`, `BRONZE_DB_NAME`, optional `BRONZE_DB_USER` / `BRONZE_DB_PASSWORD` (none = Windows auth), `BRONZE_DB_DRIVER`. Needs `pip install pyodbc`.
-
-## Setup
-
-1. `pip install requests pyodbc`
-2. `python API_Data_Landing_Script.py`
 
 ## Conventions
 
-- Timestamps stored in UTC, converted to WIB in Silver.
-- Bronze is append-only, never updated.
+- Timestamps are stored in UTC and converted to WIB in Silver.
+- Bronze is append-only.
 - Never invent numbers; cite the source of every figure.
 - BMKG must be credited on the dashboard.

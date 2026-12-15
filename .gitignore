@@ -1,2 +1,3 @@
 .env
 Landing/
+__pycache__/

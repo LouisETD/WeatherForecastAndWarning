@@ -1,56 +1,127 @@
-# Fetch location, weather forecast and early warning data from apiindonesia.id
-# Output: Landing/<name>_YYYYMMDD_HHMMSS.csv (lokasi, cuaca, peringatan_dini)
+# Landing: pull raw data straight from BMKG plus the wilayah reference CSV.
+# Files are saved as-is (no transformation). UTC timestamp in every file name.
+#
+# Output in Landing/:
+#   bmkg_cuaca_<adm4>_<ts>.json           forecast per route point (3 days, 3-hourly)
+#   bmkg_peringatan_dini_rss_<ts>.xml     active early warning feed (RSS)
+#   bmkg_peringatan_dini_cap_<id>_<ts>.xml  CAP detail for warnings in WARNING_REGIONS
+#   ref_wilayah_<ts>.csv                  kode,nama rows for Jakarta + Kota Tangerang
+#
+# Data source: BMKG (must be credited on the dashboard).
 
-import os
-import requests
-import pandas as pd
-from dotenv import load_dotenv
+import csv
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
-from datetime import datetime
 
-load_dotenv()
-APIKEY = os.environ["APIKEY"]
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-headers = {"x-api-key": APIKEY}
-landing = Path(__file__).parent / "Landing"
-# File names use the extraction time so older files are not overwritten
-timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+BASE_DIR = Path(__file__).parent
+LANDING = BASE_DIR / "Landing"
+ROUTE_FILE = BASE_DIR / "config" / "route_point.csv"
 
-# 1. Weather location search API
-# Definition: Searches by name for villages or cities that have weather forecast data. Returns a list of adm4 codes for use in the forecast endpoint.
-# Query Parameter: q = village or city name (mandatory)
-r = requests.get(
-    "https://use.apiindonesia.id/api/v1/cuaca/search",
-    params={"q": "jakarta"},
-    headers=headers,
-    timeout=30  # stop if the server does not respond within 30 seconds
+# BMKG endpoints. The forecast URL redirects (301) to www.bmkg.go.id; requests follows it.
+FORECAST_URL = "https://api.bmkg.go.id/publik/prakiraan-cuaca"
+WARNING_RSS_URL = "https://www.bmkg.go.id/alerts/nowcast/id"
+
+# Reference CSV (Kepmendagri 2022, columns: kode,nama, no header, all Indonesia)
+WILAYAH_URL = (
+    "https://raw.githubusercontent.com/Tooya12/Kode-Wilayah-Indonesia/"
+    "main/dist/kepmendagri-2022.csv"
 )
-r.raise_for_status()  # stop on an API error so it is not saved
-df = pd.json_normalize(r.json()["data"])  # only the "data" key is used
-df.to_csv(landing / f"lokasi_{timestamp}.csv", index=False)
+WILAYAH_PREFIXES = ("31", "36.71")  # DKI Jakarta, Kota Tangerang (origin Petir is here)
 
-# 2. Village weather forecast API
-# Definition: Returns a 3-day weather forecast for one village.
-# Query Parameter: adm4 = village code, or kabupaten_id = regency/city code
-r = requests.get(
-    "https://use.apiindonesia.id/api/v1/cuaca",
-    params={"adm4": "32.73.01.1001"},
-    headers=headers,
-    timeout=30
-)
-r.raise_for_status()
-df = pd.json_normalize(r.json()["data"])
-df.to_csv(landing / f"cuaca_{timestamp}.csv", index=False)
+# Keep only warnings whose RSS title/description mention these regions
+WARNING_REGIONS = ("jakarta", "banten")
 
-# 3. Weather early warning API
-# Definition: Returns all active extreme weather warnings from BMKG.
-# Query Parameter: provinsi = province name (filter)
-r = requests.get(
-    "https://use.apiindonesia.id/api/v1/peringatan-dini",
-    params={"provinsi": "Jawa Barat"},
-    headers=headers,
-    timeout=30
-)
-r.raise_for_status()
-df = pd.json_normalize(r.json()["data"])
-df.to_csv(landing / f"peringatan_dini_{timestamp}.csv", index=False)
+TIMEOUT = 30  # seconds
+PAUSE = 1.0   # seconds between BMKG calls (limit is 60 req/min per IP)
+
+TS = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def make_session():
+    session = requests.Session()
+    retry = Retry(
+        total=4,
+        backoff_factor=2,  # 2s, 4s, 8s, 16s
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET",),
+    )
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    return session
+
+
+def fetch(session, url, **kwargs):
+    r = session.get(url, timeout=TIMEOUT, **kwargs)
+    r.raise_for_status()  # stop on an error so nothing empty/bad is saved
+    time.sleep(PAUSE)
+    return r
+
+
+def save(name, content):
+    path = LANDING / name
+    path.write_bytes(content)
+    print(f"saved {path.name} ({len(content)} bytes)")
+
+
+def read_route_adm4():
+    with open(ROUTE_FILE, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    codes = []
+    for row in rows:
+        code = row["adm4"].strip()
+        if code and code not in codes:
+            codes.append(code)
+    return codes
+
+
+def land_forecast(session):
+    for adm4 in read_route_adm4():
+        r = fetch(session, FORECAST_URL, params={"adm4": adm4})
+        save(f"bmkg_cuaca_{adm4}_{TS}.json", r.content)
+
+
+def land_warnings(session):
+    r = fetch(session, WARNING_RSS_URL)
+    save(f"bmkg_peringatan_dini_rss_{TS}.xml", r.content)
+
+    root = ET.fromstring(r.content)
+    for item in root.iter("item"):
+        text = f"{item.findtext('title', '')} {item.findtext('description', '')}".lower()
+        if not any(region in text for region in WARNING_REGIONS):
+            continue
+        link = (item.findtext("link") or "").strip()
+        if not link:
+            continue
+        cap_id = re.sub(r"_alert\.xml$", "", link.rsplit("/", 1)[-1])
+        cap = fetch(session, link)
+        save(f"bmkg_peringatan_dini_cap_{cap_id}_{TS}.xml", cap.content)
+
+
+def land_wilayah(session):
+    r = fetch(session, WILAYAH_URL)
+    lines = r.content.decode("utf-8").splitlines()
+    kept = [
+        ln for ln in lines
+        if ln.split(",", 1)[0].startswith(WILAYAH_PREFIXES)
+    ]
+    if not kept:
+        raise RuntimeError("wilayah CSV has no Jakarta/Tangerang rows, source format changed?")
+    save(f"ref_wilayah_{TS}.csv", ("kode,nama\n" + "\n".join(kept) + "\n").encode("utf-8"))
+
+
+def main():
+    LANDING.mkdir(exist_ok=True)
+    session = make_session()
+    land_forecast(session)
+    land_warnings(session)
+    land_wilayah(session)
+
+
+if __name__ == "__main__":
+    main()

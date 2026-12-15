@@ -1,0 +1,5 @@
+rule_id,condition,threshold,decision,note
+1,rain_mm_per_3h,0,MOTOR,placeholder: no rain on route
+2,rain_mm_per_3h,0.5,MOTOR + jas hujan,placeholder: light rain
+3,rain_mm_per_3h,5,MOBIL,placeholder: moderate or heavier
+4,warning_on_route,1,MOBIL,any active BMKG warning on route
